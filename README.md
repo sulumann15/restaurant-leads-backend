@@ -1,37 +1,84 @@
-# Restaurant SMB Backend
+# Restaurant Leads — Multi-Agent Outreach Platform
 
-A containerized backend for the restaurant SMB sector: manage **customers**, sales
-**leads**, and **orders** over a REST API, with a **background worker** that scores and
-enriches every new lead using Groq — off the request path.
+A containerized backend for the restaurant SMB sector that manages **customers**, sales
+**leads**, and **orders** over a REST API — and, on top of that, runs an **automated
+multi-agent outreach pipeline** powered by Groq. When a lead enters the system, three
+agents collaborate to research it, write a tailored cold-outreach email, and QA-review that
+email behind hard guardrails before it is ever shown as "ready to send".
 
-## Data store
+A separate React dashboard — [`restaurant-leads-frontend`](https://github.com/sulumann15/restaurant-leads-frontend) —
+visualizes the whole pipeline live.
 
-**PostgreSQL** was chosen as the data store because the domain (customers → orders, leads
-moving through a sales pipeline) is highly relational and transactional, and benefits from
-foreign keys, unique constraints, and a typed schema enforced by SQLAlchemy + Alembic
-migrations. It runs as a Docker Compose service (`postgres:16`) so the whole stack is
-self-contained and reproducible locally with a single command. Because access goes through
-SQLAlchemy and the connection string is just an environment variable, the exact same models
-and migrations port to a managed Postgres (Neon, Supabase, AWS RDS) by changing only
-`DATABASE_URL`.
+## The three agents
+
+1. **Research agent** ([`app/agents/research_agent.py`](app/agents/research_agent.py)) reads a
+   lead from the database and asks Groq to score its fit 0–100 and write a short, actionable
+   research summary (locations, urgency, budget, competitor signals, recommended angle).
+2. **Outreach writer agent** ([`app/agents/outreach_agent.py`](app/agents/outreach_agent.py))
+   takes that research and drafts a concise, personalized outreach email (subject + body)
+   with a clear, low-pressure call to action.
+3. **QA / review agent** ([`app/agents/qa_agent.py`](app/agents/qa_agent.py)) reviews the
+   draft against deterministic guardrails *and* an LLM-as-judge score, then approves it,
+   sends it back for a redraft, or escalates it to a human.
+
+### What each agent does, how they collaborate, what to monitor (the short version)
+
+> **What each does:** the research agent scores and summarizes the lead, the outreach writer
+> turns that into a tailored email, and the QA agent gates the email on quality and safety.
+> **How they collaborate:** each agent is an independent background job that reads the previous
+> agent's output from a shared `outreach_drafts` row in Postgres, writes its own output back,
+> and hands off by enqueuing the next agent — with the QA agent looping a rejected draft back
+> to the writer (up to a capped number of attempts) before anything is marked approved.
+> **What to monitor in production:** the distribution of `pipeline_status` (especially the
+> `needs_human` and `failed` rates), QA rejection/redraft rates, Groq call volume vs. the
+> hourly rate cap and per-call latency/cost, and RQ queue depth so the worker pool can be
+> scaled before backlog builds.
 
 ## Architecture
 
 ```
-            ┌──────────┐      enqueue       ┌─────────┐
-  client ──▶│   api    │ ─────────────────▶ │  redis  │
-            │ FastAPI  │                    │ (queue) │
-            └────┬─────┘                    └────┬────┘
-                 │ read/write                    │ pop job
-                 ▼                               ▼
-            ┌──────────┐                    ┌─────────┐   Groq API
-            │ postgres │ ◀───── write ───── │ worker  │ ───────────▶ scores + summary
-            └──────────┘   score/summary    │  (RQ)   │
-                                            └─────────┘
+                         ┌──────────── shared data store (Postgres) ─────────────┐
+                         │   leads · outreach_drafts · agent_events (live log)    │
+                         └───────────────────────────────────────────────────────┘
+  POST /leads  ─┐                                  ▲ read prev output  ▲ write own output
+ (on-create)    ├─▶ RQ "agents" queue ─▶ ① Research ─▶ ② Outreach ─▶ ③ QA ─▶ approved
+  scheduler  ───┘        (hand-off via enqueue)        writer       review │   needs_human
+ sweep (~60s)                                                     redraft ◀─┘  (attempts < cap)
 ```
 
-Four services: `db` (Postgres), `redis` (queue broker), `api` (FastAPI), and `worker`
-(RQ consumer that calls Groq).
+Six Docker Compose services: `db` (Postgres), `redis` (queue broker), `api` (FastAPI),
+`worker` (RQ consumer running the agents), and `scheduler` (the automation loop).
+
+- **Hand-off through a shared store.** No agent calls another directly. Each reads from and
+  writes to the lead's `outreach_drafts` row, then enqueues the next agent on the `agents`
+  queue — so collaboration and state are durable and observable in the database.
+- **QA gate before display.** `approved` is the *only* terminal-success status and can be
+  set only by the QA agent. The UI presents a draft as ready only when it is `approved`.
+
+## Automation (no manual triggering)
+
+The workflow runs on **both** a schedule and an event:
+
+- **Scheduled sweep** — the `scheduler` service ([`app/scheduler.py`](app/scheduler.py))
+  sweeps the database every `PIPELINE_SWEEP_INTERVAL` seconds (default 60), finds any lead
+  without an in-flight pipeline (and re-picks `failed` ones under the attempt cap), and
+  enqueues the research agent. Seeded leads and anything missed are picked up automatically.
+- **On-create event** — `POST /leads` immediately enqueues the pipeline for the new lead.
+
+Every agent and every sweep writes a timestamped entry to the `agent_events` table, surfaced
+as a **live activity feed** in the UI and visible in the logs (`docker-compose logs -f worker
+scheduler`).
+
+## Guardrails (agents can't run unchecked)
+
+| Guardrail | Where | Effect |
+|-----------|-------|--------|
+| **Attempt cap** | `AGENT_MAX_ATTEMPTS` (default 2) | Outreach writer can redraft at most N times; then QA routes the lead to `needs_human`. No infinite loops. |
+| **QA approval gate** | `qa_agent.py` | A draft is approved only if rule checks pass **and** the LLM-judge score ≥ `QA_PASS_THRESHOLD` (default 70) **and** the judge approves. |
+| **Rule checks** | `qa_agent._rule_checks` | Rejects empty/over-length bodies, banned/spammy phrases ("guarantee", "100%", "risk-free", …), missing personalization, or no call to action. |
+| **Output length cap** | `OUTREACH_MAX_CHARS` (default 1200) | Generated emails are hard-truncated and re-checked. |
+| **Token ceiling** | `GROQ_MAX_TOKENS` (default 700) | Caps every Groq completion. |
+| **Global rate cap** | `GROQ_HOURLY_LIMIT` (default 200) | Redis counter caps total Groq calls per rolling hour across all agents; over budget, work defers instead of running up cost. |
 
 ## Quick start
 
@@ -41,102 +88,109 @@ Requires Docker + Docker Compose.
 git clone https://github.com/sulumann15/restaurant-leads-backend.git
 cd restaurant-leads-backend
 
-cp .env.example .env          # then set GROQ_API_KEY (and tweak credentials)
+cp .env.example .env          # then set GROQ_API_KEY (and tweak credentials/guardrails)
 
-docker-compose up --build -d  # starts db, redis, api, worker
+docker-compose up --build -d  # starts db, redis, api, worker, scheduler
                               # the api auto-runs `alembic upgrade head` on boot
 
-docker-compose exec api python scripts/seed.py   # load sample data
+docker-compose exec api python scripts/seed.py   # load sample data (the scheduler
+                                                  # then auto-runs the pipeline on it)
 ```
 
 API docs (Swagger UI): http://localhost:8000/docs · Health: http://localhost:8000/health
 
-> Use `docker compose` (v2 plugin) or `docker-compose` (v2 standalone) — both work.
+Watch the agents collaborate in real time:
+
+```bash
+docker-compose logs -f worker scheduler
+curl http://localhost:8000/api/v1/events       # the activity feed as JSON
+curl http://localhost:8000/api/v1/stats        # pipeline funnel + Groq usage
+```
+
+Then run the [frontend](https://github.com/sulumann15/restaurant-leads-frontend)
+(`npm install && npm run dev`) and open **http://localhost:5173**.
+
+> If host port 8000 is busy, start the API on another port with
+> `API_PORT=8001 docker-compose up -d` and point the frontend at it via
+> `VITE_API_TARGET=http://localhost:8001 npm run dev`.
 
 ## API endpoints
 
 Base path: `/api/v1`
 
-| Method | Path                  | Description                                            |
-|--------|-----------------------|--------------------------------------------------------|
-| POST   | `/customers`          | Create a customer                                      |
-| GET    | `/customers`          | List customers (pagination)                            |
-| GET    | `/customers/{id}`     | Get one customer                                       |
-| POST   | `/leads`              | **Create a lead → enqueues async Groq enrichment**     |
-| GET    | `/leads?status=`      | List leads (filter by pipeline status, pagination)     |
-| GET    | `/leads/{id}`         | Get one lead (shows `score` + `enrichment_summary`)    |
-| PUT    | `/leads/{id}`         | Replace a lead                                          |
-| PATCH  | `/leads/{id}`         | Update fields / advance pipeline status                |
-| POST   | `/orders`             | Create an order for a customer                         |
-| GET    | `/orders?customer_id=`| List orders (filter by customer, pagination)           |
-| GET    | `/health`             | Liveness probe                                         |
+| Method | Path                          | Description                                            |
+|--------|-------------------------------|--------------------------------------------------------|
+| POST   | `/customers`                  | Create a customer                                      |
+| GET    | `/customers`                  | List customers                                         |
+| GET    | `/customers/{id}`             | Get one customer                                       |
+| POST   | `/leads`                      | **Create a lead → auto-starts the agent pipeline**     |
+| GET    | `/leads?status=`              | List leads (filter by status)                          |
+| GET    | `/leads/{id}`                 | Get one lead (incl. legacy `score`/`enrichment_summary`)|
+| PUT/PATCH | `/leads/{id}`              | Update / advance pipeline status                       |
+| GET    | `/outreach`                   | List all outreach drafts (pipeline dashboard)          |
+| GET    | `/leads/{id}/outreach`        | Get a lead's research + draft + QA verdict             |
+| POST   | `/leads/{id}/run-pipeline`    | Manually (re)trigger the agent pipeline for a lead     |
+| GET    | `/events?lead_id=`            | Recent agent/scheduler activity (the live feed)        |
+| GET    | `/stats`                      | Pipeline funnel counts + Groq usage                    |
+| POST   | `/orders`, GET `/orders`      | Create / list orders                                   |
+| GET    | `/health`                     | Liveness probe                                         |
 
 Lead pipeline statuses follow a validated state machine:
-`new → contacted → qualified → proposal_sent → won | lost`.
+`new → contacted → qualified → proposal_sent → won | lost`. The agent pipeline has its own
+status on the draft: `queued → researching → drafting → reviewing → approved | needs_human | failed`.
 
-### Example
+## Scaling to thousands of customers
 
-```bash
-# Create a lead — returns immediately with enrichment_status "pending"
-curl -X POST http://localhost:8000/api/v1/leads \
-  -H 'Content-Type: application/json' \
-  -d '{"first_name":"Maria","last_name":"Garcia","email":"maria@bistro.com",
-       "company":"Bella Bistro","notes":"3 downtown locations, wants online ordering"}'
-
-# A moment later the worker has scored it via Groq:
-curl http://localhost:8000/api/v1/leads/<lead_id>
-# -> { ..., "score": 82, "enrichment_summary": "...", "enrichment_status": "done" }
-```
-
-## Background job
-
-On `POST /leads`, the API enqueues an `enrich_lead` job onto Redis and responds right away.
-The `worker` service ([`app/worker.py`](app/worker.py)) pops the job and runs
-[`app/jobs/enrich.py`](app/jobs/enrich.py): it sets the lead to `processing`, asks Groq
-(`llama-3.3-70b-versatile`) to return a JSON `{score 0-100, summary}`, writes the result
-back, and marks the lead `done` (or `failed` on error). Watch it work with:
-
-```bash
-docker-compose logs -f worker
-```
+The design scales horizontally because the agents are stateless background jobs that
+coordinate only through Postgres and Redis. To go from a demo to thousands of customers and
+tens of thousands of leads, run **many `worker` replicas** consuming the `agents` queue (RQ
+scales by simply adding workers), and shard or batch the **scheduler** sweep (e.g. by lead
+hash, or switch from a polling sweep to event-driven enqueue plus a periodic reconciliation
+job) so it never scans the whole table at once. The per-process hourly Groq counter becomes a
+**shared, distributed token-bucket** in Redis with per-tenant quotas, and Groq calls are
+**batched and cached** (identical research inputs reuse results) to control cost and stay
+within provider rate limits; prompts/outputs move to a cheaper model tier for low-value leads
+and a stronger tier for high-value ones. On the data layer, add **read replicas** for the
+dashboard's read-heavy `/outreach`, `/events`, and `/stats` queries, partition `agent_events`
+by time with a retention policy, and index `outreach_drafts(pipeline_status)` for the sweep.
+Finally, `needs_human` and `failed` become real **review/dead-letter queues** with alerting on
+their rates, so human reviewers and on-call engineers scale alongside throughput rather than
+becoming a bottleneck.
 
 ## Configuration & secrets
 
-All configuration lives in `.env` (which is **git-ignored**); `.env.example` documents
-every key. Secrets — the Postgres password and `GROQ_API_KEY` — are never committed and are
-injected into the containers via `env_file`. Copy the example and fill it in before running:
-
-```bash
-cp .env.example .env
-```
+All configuration lives in `.env` (which is **git-ignored**); `.env.example` documents every
+key, including the guardrail knobs and `CORS_ORIGINS` for the frontend. Secrets — the Postgres
+password and `GROQ_API_KEY` — are never committed and are injected into the containers via
+`env_file`. Groq is only ever called server-side (the frontend never sees the key).
 
 ## Project layout
 
 ```
 app/
-  main.py            FastAPI app + routers + /health
-  config.py          pydantic-settings (DATABASE_URL, REDIS_URL, GROQ_API_KEY)
+  main.py            FastAPI app + routers + CORS + /health
+  config.py          settings incl. guardrail + automation knobs
   database.py        SQLAlchemy engine / session / Base
-  queue.py           RQ queue bound to Redis
-  worker.py          RQ worker launcher
-  models/            customer, lead (+ enrichment fields), order
+  queue.py           RQ queues: "enrichment" (legacy) + "agents" (pipeline)
+  worker.py          RQ worker (consumes agents + enrichment)
+  scheduler.py       automation loop (periodic pipeline sweep)
+  agents/            common.py + research / outreach / qa agents
+  models/            customer, lead, order, outreach_draft, agent_event
   schemas/           Pydantic request/response models
-  services/          business logic (incl. lead status state machine)
-  routers/           customers, leads, orders
-  jobs/enrich.py     Groq lead-scoring background task
-alembic/             migration env + 0001_initial (customers, leads, orders)
+  services/          business logic (leads, outreach, events, stats)
+  routers/           customers, leads, orders, outreach, events, stats
+  jobs/enrich.py     original single-shot enrichment job (legacy)
+alembic/             0001_initial + 0002_agent_pipeline
 scripts/seed.py      reproducible sample data
-Dockerfile           api/worker image
-docker-compose.yml   db + redis + api + worker
+docker-compose.yml   db + redis + api + worker + scheduler
 ```
 
-## Local development without Docker
+## Data store
 
-```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-# point DATABASE_URL/REDIS_URL at local services, then:
-alembic upgrade head
-uvicorn app.main:app --reload          # API
-python -m app.worker                   # worker (separate terminal)
+**PostgreSQL** is the data store: the domain (customers → orders, leads through a pipeline,
+and now multi-agent drafts + an event log) is highly relational and benefits from foreign
+keys, unique constraints, and a typed schema enforced by SQLAlchemy + Alembic. It runs as a
+Compose service for a self-contained local setup, but because access is only ever via
+`DATABASE_URL`, the same models and migrations port to a managed Postgres (Neon/Supabase/RDS)
+with no code changes.
 ```

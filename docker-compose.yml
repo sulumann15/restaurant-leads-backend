@@ -25,7 +25,8 @@ services:
     build: .
     env_file: .env
     ports:
-      - "8000:8000"
+      # Host port is configurable (default 8000) so it can dodge a busy port locally.
+      - "${API_PORT:-8000}:8000"
     depends_on:
       db:
         condition: service_healthy
@@ -35,6 +36,16 @@ services:
   worker:
     build: .
     entrypoint: ["python", "-m", "app.worker"]
+    env_file: .env
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  scheduler:
+    build: .
+    entrypoint: ["python", "-m", "app.scheduler"]
     env_file: .env
     depends_on:
       db:

@@ -25,17 +25,30 @@ def create(db: Session, lead_in: LeadCreate) -> Lead:
     db.commit()
     db.refresh(lead)
 
-    # Hand the slow Groq scoring/enrichment off to the background worker so the
-    # API responds immediately. Import locally so a Redis outage can't break
-    # module import elsewhere.
-    try:
-        from app.queue import queue
-
-        queue.enqueue("app.jobs.enrich.enrich_lead", str(lead.id))
-    except Exception:  # pragma: no cover - enqueue failure must not break the request
-        logger.exception("Failed to enqueue enrichment job for lead %s", lead.id)
+    # On-create event trigger: kick off the multi-agent outreach pipeline
+    # (research -> outreach writer -> QA) off the request path so the API
+    # responds immediately. The scheduler sweep is the backstop for anything
+    # not triggered here. Import locally so a Redis outage can't break module
+    # import elsewhere, and swallow enqueue errors so the request still succeeds.
+    enqueue_pipeline(lead.id)
 
     return lead
+
+
+def enqueue_pipeline(lead_id: UUID) -> bool:
+    """Create the shared draft (if needed) and enqueue the research agent.
+
+    Used by both the on-create event and the manual re-trigger endpoint.
+    Returns True if the job was enqueued.
+    """
+    try:
+        from app.queue import agents_queue
+
+        agents_queue.enqueue("app.agents.research_agent.run_research", str(lead_id))
+        return True
+    except Exception:  # pragma: no cover - enqueue failure must not break the request
+        logger.exception("Failed to enqueue outreach pipeline for lead %s", lead_id)
+        return False
 
 
 def get_one(db: Session, lead_id: UUID) -> Lead:
